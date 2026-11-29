@@ -112,6 +112,10 @@ func New(ctx context.Context, options *option.Options) (*Factory, error) {
 		factory.configProvider = configProvider
 		factory.raftInterceptor = configProvider
 		factory.mu.Unlock()
+		// An entry raft applied after the provider's watch first loaded
+		// the config, and before the interceptor was set, found none: one
+		// more reload covers it. The signal never blocks.
+		configProvider.OnApplied(metadatacodec.ClusterConfigCodec.GetKey(), nil, 0)
 		factory.statusProvider = raft.NewProvider(ctx, factory.raft, metadatacodec.ClusterStatusCodec, metadatacommon.WatchDisabled)
 	default:
 		return nil, errors.New(`must be one of "memory", "configmap", "raft" or "file"`)
