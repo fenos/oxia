@@ -18,11 +18,13 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/oxia-db/oxia/common/failpoint"
 	metadatacommon "github.com/oxia-db/oxia/oxiad/common/metadata"
 	"github.com/oxia-db/oxia/oxiad/coordinator/metadata/provider/raft"
 	"github.com/oxia-db/oxia/oxiad/coordinator/option"
@@ -176,6 +178,35 @@ func TestFactoryOnAppliedForwardsToInterceptor(t *testing.T) {
 	factory.OnApplied("key", []byte("data"), 2)
 	assert.Equal(t, []string{"key"}, interceptor.keys)
 	assert.Equal(t, []int64{2}, interceptor.versions)
+}
+
+// The raft group may apply an entry, and call the factory as its
+// interceptor, while the factory is still being built, as a follower
+// applies its leader's log as it joins: the call reads the factory's
+// interceptor without racing the factory's own setting of it.
+func TestAnEntryAppliedWhileTheFactoryIsBuiltDoesNotRaceItsInterceptor(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := listener.Addr().String()
+	require.NoError(t, listener.Close())
+
+	var applying sync.WaitGroup
+
+	failpoint.Enable("metadata.raftStarted", func(interceptor raft.Interceptor) {
+		applying.Go(func() { interceptor.OnApplied("key", []byte("data"), 1) })
+	})
+	defer failpoint.Disable("metadata.raftStarted")
+
+	factory, err := New(t.Context(), &option.Options{Metadata: option.MetadataOptions{
+		ProviderOptions: option.ProviderOptions{
+			ProviderName: metadatacommon.NameRaft,
+			Raft:         option.RaftMetadata{Address: address, Peers: []string{address}, DataDir: t.TempDir()},
+		},
+	}})
+	require.NoError(t, err)
+
+	applying.Wait()
+	require.NoError(t, factory.Close())
 }
 
 func TestNewRejectsNilOptions(t *testing.T) {

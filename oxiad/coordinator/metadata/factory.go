@@ -22,6 +22,7 @@ import (
 
 	"go.uber.org/multierr"
 
+	"github.com/oxia-db/oxia/common/failpoint"
 	commonproto "github.com/oxia-db/oxia/common/proto"
 	metadatacommon "github.com/oxia-db/oxia/oxiad/common/metadata"
 	metadatacodec "github.com/oxia-db/oxia/oxiad/common/metadata/codec"
@@ -48,11 +49,18 @@ type Factory struct {
 	raftInterceptor raft.Interceptor
 }
 
+// OnApplied forwards an entry raft applied to the interceptor. Raft calls
+// it from its own goroutine as soon as its group starts, while New may
+// still be setting the interceptor: the lock orders the two.
 func (f *Factory) OnApplied(key string, data []byte, version int64) {
-	if f.raftInterceptor == nil {
+	f.mu.Lock()
+	interceptor := f.raftInterceptor
+	f.mu.Unlock()
+
+	if interceptor == nil {
 		return
 	}
-	f.raftInterceptor.OnApplied(key, data, version)
+	interceptor.OnApplied(key, data, version)
 }
 
 func New(ctx context.Context, options *option.Options) (*Factory, error) {
@@ -89,12 +97,21 @@ func New(ctx context.Context, options *option.Options) (*Factory, error) {
 		if factory.raft, err = raft.NewFromConfig(raft.Config{Address: meta.Raft.Address, Peers: meta.Raft.Peers, BootstrapNodes: meta.Raft.BootstrapNodes, DataDir: meta.Raft.DataDir}, factory); err != nil {
 			return nil, fmt.Errorf("failed to create raft metadata provider: %w", err)
 		}
+		// From here on the raft group may apply entries, and call the
+		// factory as its interceptor, while the factory is still being
+		// built: a test makes such a call in that window.
+		if started, ok := failpoint.Eval[func(raft.Interceptor)]("metadata.raftStarted"); ok {
+			started(factory)
+		}
 		configProvider := raft.NewProvider(ctx, factory.raft, metadatacodec.ClusterConfigCodec, metadatacommon.WatchEnabled)
-		factory.configProvider = configProvider
 		// Raft apply callbacks only drive the config watch today.
 		// Status watch is intentionally unsupported; if we add it later,
-		// this needs to fan out to the status provider too.
+		// this needs to fan out to the status provider too. Raft may call
+		// OnApplied already, so the interceptor is set under the lock.
+		factory.mu.Lock()
+		factory.configProvider = configProvider
 		factory.raftInterceptor = configProvider
+		factory.mu.Unlock()
 		factory.statusProvider = raft.NewProvider(ctx, factory.raft, metadatacodec.ClusterStatusCodec, metadatacommon.WatchDisabled)
 	default:
 		return nil, errors.New(`must be one of "memory", "configmap", "raft" or "file"`)
